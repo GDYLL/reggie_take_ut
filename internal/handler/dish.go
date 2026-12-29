@@ -29,20 +29,27 @@ func (DishController) Page(_ http.ResponseWriter, r *http.Request) (any, error) 
 
 // List 返回在售菜品（含口味），供移动端点餐和管理端套餐选菜使用
 func (DishController) List(_ http.ResponseWriter, r *http.Request) (any, error) {
-	db := global.DB.WithContext(r.Context())
-	q := whereLike(db, "name", r.URL.Query().Get("name")).Where("status = ?", model.StatusOn)
-	if s := r.URL.Query().Get("categoryId"); s != "" {
-		id, err := types.ParseID(s)
-		if err != nil {
-			return nil, fail("无效的分类")
-		}
-		q = q.Where("category_id = ?", id)
-	}
-	var list []model.Dish
-	if err := q.Order("sort, update_time DESC").Find(&list).Error; err != nil {
+	id, err := queryCategoryID(r)
+	if err != nil {
 		return nil, err
 	}
-	return dishDtos(db, list, true)
+	name := r.URL.Query().Get("name")
+	load := func() ([]model.DishDto, error) {
+		db := global.DB.WithContext(r.Context())
+		q := whereLike(db, "name", name).Where("status = ?", model.StatusOn)
+		if id > 0 {
+			q = q.Where("category_id = ?", id)
+		}
+		var list []model.Dish
+		if err := q.Order("sort, update_time DESC").Find(&list).Error; err != nil {
+			return nil, err
+		}
+		return dishDtos(db, list, true)
+	}
+	if name != "" { // 搜索词变化多，不缓存
+		return load()
+	}
+	return cachedMenu(r.Context(), "dish:"+id.String(), load)
 }
 
 func (DishController) Get(_ http.ResponseWriter, r *http.Request) (any, error) {
@@ -78,7 +85,7 @@ func (DishController) Save(w http.ResponseWriter, r *http.Request) (any, error) 
 		}
 		return replaceFlavors(tx, dto)
 	})
-	return "新增菜品成功", err
+	return "新增菜品成功", menuChanged(r.Context(), err)
 }
 
 // Update 修改菜品和口味。编辑页没有售卖状态控件却固定提交 status=1，
@@ -104,7 +111,7 @@ func (DishController) Update(w http.ResponseWriter, r *http.Request) (any, error
 		}
 		return replaceFlavors(tx, dto)
 	})
-	return "修改菜品成功", err
+	return "修改菜品成功", menuChanged(r.Context(), err)
 }
 
 func (DishController) UpdateStatus(_ http.ResponseWriter, r *http.Request) (any, error) {
@@ -136,7 +143,20 @@ func (DishController) Delete(_ http.ResponseWriter, r *http.Request) (any, error
 		}
 		return tx.Where("id IN ?", ids).Delete(&model.Dish{}).Error
 	})
-	return "删除菜品成功", err
+	return "删除菜品成功", menuChanged(r.Context(), err)
+}
+
+// queryCategoryID 解析可选的 categoryId，未传时返回 0
+func queryCategoryID(r *http.Request) (types.ID, error) {
+	s := r.URL.Query().Get("categoryId")
+	if s == "" {
+		return 0, nil
+	}
+	id, err := types.ParseID(s)
+	if err != nil {
+		return 0, fail("无效的分类")
+	}
+	return id, nil
 }
 
 func decodeDish(w http.ResponseWriter, r *http.Request) (*model.DishDto, error) {
@@ -217,5 +237,5 @@ func updateStatus(r *http.Request, table any) (any, error) {
 		"update_time": types.Now(),
 		"update_user": common.CurrentID(r.Context()),
 	}).Error
-	return "状态修改成功", err
+	return "状态修改成功", menuChanged(r.Context(), err)
 }

@@ -31,12 +31,6 @@ func codeKey(phone string) string     { return "reggie:code:" + phone }
 func attemptKey(phone string) string  { return "reggie:code:attempt:" + phone }
 func intervalKey(phone string) string { return "reggie:code:interval:" + phone }
 
-// sendSMS 发送验证码。目前只写到服务端日志，正式使用时在这里接入短信服务商的 SDK。
-var sendSMS = func(phone, code string) error {
-	log.Printf("【验证码】手机号 %s，验证码 %s，5 分钟内有效", phone, code)
-	return nil
-}
-
 func (UserController) SendMsg(w http.ResponseWriter, r *http.Request) (any, error) {
 	var in struct{ Phone string }
 	if err := decode(w, r, &in); err != nil {
@@ -64,7 +58,12 @@ func (UserController) SendMsg(w http.ResponseWriter, r *http.Request) (any, erro
 	if err := global.Cache.Del(ctx, attemptKey(in.Phone)); err != nil {
 		return nil, err
 	}
-	return "验证码已发送", sendSMS(in.Phone, code)
+	if err := global.SendSMS(ctx, in.Phone, code); err != nil {
+		log.Printf("发送验证码失败: %v", err)
+		_ = global.Cache.Del(ctx, codeKey(in.Phone), intervalKey(in.Phone)) // 允许立即重试
+		return nil, fail("验证码发送失败，请稍后再试")
+	}
+	return "验证码已发送", nil
 }
 
 // Login 校验验证码并登录，首次登录的手机号自动注册

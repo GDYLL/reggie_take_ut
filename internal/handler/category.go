@@ -77,7 +77,7 @@ func (CategoryController) Update(w http.ResponseWriter, r *http.Request) (any, e
 	if res.RowsAffected == 0 {
 		return nil, fail("分类不存在")
 	}
-	return "修改分类成功", nil
+	return "修改分类成功", menuChanged(r.Context(), nil)
 }
 
 // Delete 删除分类；仍关联菜品或套餐时拒绝

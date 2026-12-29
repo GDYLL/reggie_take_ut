@@ -2,6 +2,7 @@ package config
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"reggie_take_ut/internal/global"
 	"reggie_take_ut/pkg/cache"
 	"reggie_take_ut/pkg/session"
+	"reggie_take_ut/pkg/sms"
 )
 
 // InitConfig 读取 config/config.yml 并初始化数据库、缓存和 session。
@@ -42,6 +44,29 @@ func InitConfig() error {
 		return fmt.Errorf("连接 MySQL 失败: %w", err)
 	}
 	initCache()
+	global.ImageDir = viper.GetString("upload.path")
+	return initSMS()
+}
+
+func initSMS() error {
+	if !viper.GetBool("sms.enabled") {
+		log.Println("短信未启用，验证码将打印在日志里")
+		global.SendSMS = func(_ context.Context, phone, code string) error {
+			log.Printf("【验证码】手机号 %s，验证码 %s，5 分钟内有效", phone, code)
+			return nil
+		}
+		return nil
+	}
+	a := sms.Aliyun{
+		AccessKeyID:     viper.GetString("sms.access-key-id"),
+		AccessKeySecret: viper.GetString("sms.access-key-secret"),
+		SignName:        viper.GetString("sms.sign-name"),
+		TemplateCode:    viper.GetString("sms.template-code"),
+	}
+	if a.AccessKeyID == "" || a.AccessKeySecret == "" || a.SignName == "" || a.TemplateCode == "" {
+		return errors.New("已启用短信，但 sms 配置不完整")
+	}
+	global.SendSMS = a.Send
 	return nil
 }
 
@@ -92,7 +117,7 @@ func initCache() {
 	defer cancel()
 	if err := c.Ping(ctx).Err(); err != nil {
 		_ = c.Close()
-		log.Printf("Redis 不可用，验证码改存内存: %v", err)
+		log.Printf("Redis 不可用，验证码和菜单缓存改存内存: %v", err)
 		global.Cache = cache.NewMemory()
 		return
 	}

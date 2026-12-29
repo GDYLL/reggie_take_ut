@@ -40,16 +40,19 @@ func (SetmealController) Page(_ http.ResponseWriter, r *http.Request) (any, erro
 
 // List 返回分类下在售的套餐
 func (SetmealController) List(_ http.ResponseWriter, r *http.Request) (any, error) {
-	q := global.DB.WithContext(r.Context()).Where("status = ?", model.StatusOn)
-	if s := r.URL.Query().Get("categoryId"); s != "" {
-		id, err := types.ParseID(s)
-		if err != nil {
-			return nil, fail("无效的分类")
-		}
-		q = q.Where("category_id = ?", id)
+	id, err := queryCategoryID(r)
+	if err != nil {
+		return nil, err
 	}
-	list := []model.Setmeal{}
-	return list, q.Order("update_time DESC").Find(&list).Error
+	return cachedMenu(r.Context(), "setmeal:"+id.String(), func() ([]model.Setmeal, error) {
+		q := global.DB.WithContext(r.Context()).Where("status = ?", model.StatusOn)
+		if id > 0 {
+			q = q.Where("category_id = ?", id)
+		}
+		list := []model.Setmeal{}
+		err := q.Order("update_time DESC").Find(&list).Error
+		return list, err
+	})
 }
 
 func (SetmealController) Get(_ http.ResponseWriter, r *http.Request) (any, error) {
@@ -118,7 +121,7 @@ func (SetmealController) Save(w http.ResponseWriter, r *http.Request) (any, erro
 		}
 		return replaceSetmealDishes(tx, dto)
 	})
-	return "新增套餐成功", err
+	return "新增套餐成功", menuChanged(r.Context(), err)
 }
 
 // Update 修改套餐，不更新售卖状态，原因同 DishController.Update
@@ -143,7 +146,7 @@ func (SetmealController) Update(w http.ResponseWriter, r *http.Request) (any, er
 		}
 		return replaceSetmealDishes(tx, dto)
 	})
-	return "修改套餐成功", err
+	return "修改套餐成功", menuChanged(r.Context(), err)
 }
 
 func (SetmealController) UpdateStatus(_ http.ResponseWriter, r *http.Request) (any, error) {
@@ -169,7 +172,7 @@ func (SetmealController) Delete(_ http.ResponseWriter, r *http.Request) (any, er
 		}
 		return tx.Where("id IN ?", ids).Delete(&model.Setmeal{}).Error
 	})
-	return "删除套餐成功", err
+	return "删除套餐成功", menuChanged(r.Context(), err)
 }
 
 func decodeSetmeal(w http.ResponseWriter, r *http.Request) (*model.SetmealDto, error) {

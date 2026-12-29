@@ -4,6 +4,16 @@ session:
   # 签名密钥，至少 32 个字符。留空则每次启动随机生成（重启后需重新登录）。
   # 部署时用环境变量 REGGIE_SESSION_SECRET 设置，不要提交到仓库。
   secret: ""
+upload:
+  path: static/images
+# 阿里云短信。不启用时验证码打印在服务端日志里。
+# 密钥请用环境变量 REGGIE_SMS_ACCESS_KEY_ID、REGGIE_SMS_ACCESS_KEY_SECRET 设置，不要提交到仓库。
+sms:
+  enabled: false
+  access-key-id: ""
+  access-key-secret: ""
+  sign-name: ""
+  template-code: "" # 模板变量名须为 code
 database:
   mysql:
     datasource:
@@ -12,7 +22,7 @@ database:
       username: root
       password: 12345
       dbname: reggie
-  # 可选：连不上时验证码改存进程内存
+  # 可选：连不上时验证码和菜单缓存改存进程内存
   redis:
     host: 127.0.0.1
     port: 6379

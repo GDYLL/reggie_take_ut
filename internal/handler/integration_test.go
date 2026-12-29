@@ -2,7 +2,9 @@ package handler_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"mime/multipart"
@@ -19,6 +21,7 @@ import (
 	"time"
 
 	"reggie_take_ut/config"
+	"reggie_take_ut/internal/global"
 	"reggie_take_ut/internal/router"
 )
 
@@ -318,6 +321,56 @@ func TestDishAndSetmeal(t *testing.T) {
 	c.ok("POST", "/setmeal/status/0?ids="+sid, "", nil)
 	c.ok("DELETE", "/setmeal?ids="+sid, "", nil)
 	c.ok("DELETE", "/dish?ids="+id, "", nil)
+}
+
+func TestMenuCache(t *testing.T) {
+	c := admin(t)
+	list := func(path string) (out []obj) {
+		c.ok("GET", path, "", &out)
+		return
+	}
+	dishes, meals := "/dish/list?categoryId="+dishCategory, "/setmeal/list?categoryId="+setmealCategory
+	before := list(dishes)
+	if d := findBy(before, "id", seedDish); d == nil {
+		t.Fatal("缺少种子菜品")
+	}
+
+	// 绕过接口改库，列表不变说明命中了缓存
+	rename := func(name string) {
+		if err := global.DB.Exec("UPDATE dish SET name = ? WHERE id = ?", name, seedDish).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	rename("改名")
+	defer func() { rename("辣子鸡"); c.ok("POST", "/dish/status/1?ids="+seedDish, "", nil) }()
+	after := list(dishes)
+	if fmt.Sprint(before) != fmt.Sprint(after) {
+		t.Error("未命中缓存，或缓存内容与直接查库不一致")
+	}
+
+	// 通过接口修改后立即生效
+	c.ok("POST", "/dish/status/0?ids="+seedDish, "", nil)
+	if findBy(list(dishes), "id", seedDish) != nil {
+		t.Error("停售后菜品仍在列表中")
+	}
+	list(meals)
+	c.ok("POST", "/setmeal/status/0?ids="+seedSetmeal, "", nil)
+	if findBy(list(meals), "id", seedSetmeal) != nil {
+		t.Error("停售后套餐仍在列表中")
+	}
+	c.ok("POST", "/setmeal/status/1?ids="+seedSetmeal, "", nil)
+	if findBy(list(meals), "id", seedSetmeal) == nil {
+		t.Error("起售后套餐未出现")
+	}
+}
+
+func TestSMSFailure(t *testing.T) {
+	c, send := newClient(t), global.SendSMS
+	defer func() { global.SendSMS = send }()
+	global.SendSMS = func(context.Context, string, string) error { return errors.New("模拟故障") }
+	c.fails("POST", "/user/sendMsg", `{"phone":"13600000001"}`, "发送失败")
+	global.SendSMS = send
+	c.ok("POST", "/user/sendMsg", `{"phone":"13600000001"}`, nil) // 失败后可立即重试
 }
 
 func TestLoginCode(t *testing.T) {
