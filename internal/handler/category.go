@@ -1,140 +1,134 @@
 package handler
 
 import (
-	"encoding/json"
-	"github.com/prynnekey/go-reggie/global"
 	"net/http"
+	"strings"
+
+	"gorm.io/gorm"
+
+	"reggie_take_ut/internal/global"
 	"reggie_take_ut/internal/model"
 	"reggie_take_ut/pkg/common"
-	"reggie_take_ut/pkg/session"
-	"strconv"
-	"time"
+	"reggie_take_ut/pkg/idgen"
+	"reggie_take_ut/pkg/types"
 )
 
-type CategoryController struct {
+type CategoryController struct{}
+
+const dupCategory = "该分类名称已存在"
+
+func (CategoryController) Page(_ http.ResponseWriter, r *http.Request) (any, error) {
+	return paginate[model.Category](r, global.DB.WithContext(r.Context()), "sort, id")
 }
 
-func (c CategoryController) Page(w http.ResponseWriter, r *http.Request) {
-
-	num := r.URL.Query().Get("page")
-	size := r.URL.Query().Get("size")
-
-	pageNum, _ := strconv.Atoi(num)
-	if pageNum <= 0 {
-		pageNum = 1
+// List 按类型查询分类，不传 type 时返回全部
+func (CategoryController) List(_ http.ResponseWriter, r *http.Request) (any, error) {
+	q := global.DB.WithContext(r.Context())
+	if t := r.URL.Query().Get("type"); t != "" {
+		q = q.Where("type = ?", t)
 	}
-
-	pageSize, _ := strconv.Atoi(size)
-	if pageSize <= 0 {
-		pageSize = 10
-	}
-
-	offset := (pageNum - 1) * pageSize
-
-	var category []model.Category
-	if global.DB.Table("category").Offset(offset).Limit(pageSize).Find(&category).Error != nil {
-		http.Error(w, "查询失败", http.StatusInternalServerError)
-		return
-	}
-	var total int64
-	if global.DB.Table("category").Count(&total).Error != nil {
-		http.Error(w, "查询失败", http.StatusInternalServerError)
-		return
-	}
-	responseData := model.ResponseData{
-		Records: category,
-		Total:   total,
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-
-	err := json.NewEncoder(w).Encode(common.Result{}.Success(responseData))
-	if err != nil {
-		http.Error(w, "JSON 编码失败", http.StatusInternalServerError)
-		return
-	}
-	return
+	list := []model.Category{}
+	return list, q.Order("sort, update_time DESC").Find(&list).Error
 }
 
-func (c CategoryController) Update(w http.ResponseWriter, r *http.Request) {
-	var category model.Category
-
-	if err := json.NewDecoder(r.Body).Decode(&category); err != nil {
-		http.Error(w, "JSON 解码失败", http.StatusBadRequest)
-		return
-	}
-
-	// 从 session 中获取当前用户 ID
-	session, err1 := session.Store.Get(r, session.SessionName)
-	if err1 != nil {
-		http.Error(w, "获取用户信息失败", http.StatusInternalServerError)
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-
-	// 查询当前套餐或菜品是否已存在
-	var count int64
-	if global.DB.Model(&model.Category{}).Where("name = ?", category.Name).Count(&count); count > 0 {
-		json.NewEncoder(w).Encode(common.Result{}.Error("该分类已存在"))
-		return
-	}
-
-	category.UpdateUser = session.Values["employee_id"].(string)
-	category.UpdateTime = time.Now()
-
-	if err := global.DB.Model(&model.Category{}).Omit("id").Where("id = ?", category.ID).Updates(&category).Error; err != nil {
-		http.Error(w, "更新失败", http.StatusInternalServerError)
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-
-	err := json.NewEncoder(w).Encode(common.Result{}.Success("更新成功"))
+func (CategoryController) Get(_ http.ResponseWriter, r *http.Request) (any, error) {
+	id, err := pathID(r)
 	if err != nil {
-		http.Error(w, "系统错误", http.StatusInternalServerError)
-		return
+		return nil, err
 	}
-	return
+	var c model.Category
+	err = global.DB.WithContext(r.Context()).First(&c, id).Error
+	return c, notFound(err, "分类不存在")
 }
 
-func (c CategoryController) Save(w http.ResponseWriter, r *http.Request) {
-	var category model.Category
-	if err := json.NewDecoder(r.Body).Decode(&category); err != nil {
-		http.Error(w, "JSON 解码失败", http.StatusBadRequest)
-		return
+func (CategoryController) Save(w http.ResponseWriter, r *http.Request) (any, error) {
+	var c model.Category
+	if err := decode(w, r, &c); err != nil {
+		return nil, err
 	}
-	category.CreateTime = time.Now()
-	category.UpdateTime = time.Now()
-
-	// 从 session 中获取当前用户 ID
-	session, err1 := session.Store.Get(r, session.SessionName)
-	if err1 != nil {
-		http.Error(w, "获取用户信息失败", http.StatusInternalServerError)
-		return
+	if c.Name = strings.TrimSpace(c.Name); c.Name == "" {
+		return nil, fail("分类名称不能为空")
 	}
-
-	w.Header().Set("Content-Type", "application/json")
-
-	// 查询当前套餐或菜品是否已存在
-	var count int64
-	if global.DB.Model(&model.Category{}).Where("name = ?", category.Name).Count(&count); count > 0 {
-		json.NewEncoder(w).Encode(common.Result{}.Error("该分类已存在"))
-		return
+	if c.Type != model.CategoryDish && c.Type != model.CategorySetmeal {
+		return nil, fail("无效的分类类型")
 	}
-
-	employeeID, _ := session.Values["employee_id"].(string)
-	category.CreateUser = employeeID
-	category.UpdateUser = employeeID
-
-	if err := global.DB.Create(&category).Error; err != nil {
-		http.Error(w, "创建失败", http.StatusInternalServerError)
-		return
+	c.ID = types.ID(idgen.Next())
+	c.Audit = model.NewAudit(common.CurrentID(r.Context()))
+	if err := global.DB.WithContext(r.Context()).Create(&c).Error; err != nil {
+		return nil, dupName(err, dupCategory)
 	}
+	return "新增分类成功", nil
+}
 
-	err := json.NewEncoder(w).Encode(common.Result{}.Success("创建成功"))
+func (CategoryController) Update(w http.ResponseWriter, r *http.Request) (any, error) {
+	var c model.Category
+	if err := decode(w, r, &c); err != nil {
+		return nil, err
+	}
+	if c.Name = strings.TrimSpace(c.Name); c.Name == "" {
+		return nil, fail("分类名称不能为空")
+	}
+	c.Audit = model.NewAudit(common.CurrentID(r.Context()))
+	res := global.DB.WithContext(r.Context()).Model(&model.Category{}).Where("id = ?", c.ID).
+		Select("name", "sort", "update_time", "update_user").Updates(&c)
+	if res.Error != nil {
+		return nil, dupName(res.Error, dupCategory)
+	}
+	if res.RowsAffected == 0 {
+		return nil, fail("分类不存在")
+	}
+	return "修改分类成功", nil
+}
+
+// Delete 删除分类；仍关联菜品或套餐时拒绝
+func (CategoryController) Delete(_ http.ResponseWriter, r *http.Request) (any, error) {
+	ids, err := queryIDs(r)
 	if err != nil {
-		http.Error(w, "系统错误", http.StatusInternalServerError)
+		return nil, err
 	}
-	return
+	err = global.DB.WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+		var n int64
+		if err := tx.Model(&model.Dish{}).Where("category_id IN ?", ids).Count(&n).Error; err != nil {
+			return err
+		}
+		if n > 0 {
+			return fail("当前分类下关联了菜品，不能删除")
+		}
+		if err := tx.Model(&model.Setmeal{}).Where("category_id IN ?", ids).Count(&n).Error; err != nil {
+			return err
+		}
+		if n > 0 {
+			return fail("当前分类下关联了套餐，不能删除")
+		}
+		return tx.Where("id IN ?", ids).Delete(&model.Category{}).Error
+	})
+	return "删除分类成功", err
+}
+
+// checkCategory 确认分类存在且类型匹配
+func checkCategory(tx *gorm.DB, id types.ID, typ types.Int) error {
+	var n int64
+	if err := tx.Model(&model.Category{}).Where("id = ? AND type = ?", id, typ).Count(&n).Error; err != nil {
+		return err
+	}
+	if n == 0 {
+		return fail("请选择正确的分类")
+	}
+	return nil
+}
+
+// categoryNames 批量查询分类名称
+func categoryNames(tx *gorm.DB, ids []types.ID) (map[types.ID]string, error) {
+	names := map[types.ID]string{}
+	if len(ids) == 0 {
+		return names, nil
+	}
+	var list []model.Category
+	if err := tx.Select("id", "name").Where("id IN ?", ids).Find(&list).Error; err != nil {
+		return nil, err
+	}
+	for _, c := range list {
+		names[c.ID] = c.Name
+	}
+	return names, nil
 }

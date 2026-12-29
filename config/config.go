@@ -1,76 +1,101 @@
 package config
 
 import (
+	"context"
 	"fmt"
+	"log"
+	"strings"
+	"time"
+
 	"github.com/go-redis/redis/v8"
-	"github.com/prynnekey/go-reggie/global"
+	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/spf13/viper"
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 	"gorm.io/gorm/schema"
-	"log"
-	"os"
+
+	"reggie_take_ut/internal/global"
+	"reggie_take_ut/pkg/cache"
+	"reggie_take_ut/pkg/session"
 )
 
-var _ *redis.Client
-
-func InitConfig() {
-	// 获取当前项目目录
-	dir, err := os.Getwd()
-	if err != nil {
-		log.Println("os.Getwd err:", err)
-	}
-	// 设置文件名和文件后缀
+// InitConfig 读取 config/config.yml 并初始化数据库、缓存和 session。
+// 任何配置项都能用环境变量覆盖，例如 database.mysql.datasource.password
+// 对应 REGGIE_DATABASE_MYSQL_DATASOURCE_PASSWORD。
+func InitConfig() error {
 	viper.SetConfigName("config")
 	viper.SetConfigType("yml")
-	// 配置文件所在文件夹
-	viper.AddConfigPath(dir + "/config")
+	viper.AddConfigPath("./config")
+	viper.SetEnvPrefix("REGGIE")
+	viper.SetEnvKeyReplacer(strings.NewReplacer(".", "_", "-", "_"))
+	viper.AutomaticEnv()
 
-	err = viper.ReadInConfig()
-	if err != nil {
-		panic(err)
+	if err := viper.ReadInConfig(); err != nil {
+		return fmt.Errorf("读取配置失败（请在项目根目录启动）: %w", err)
 	}
 
-	initMysql()
-	initRedis()
+	if err := session.Init(viper.GetString("session.secret")); err != nil {
+		return err
+	}
+	if err := initMysql(); err != nil {
+		return fmt.Errorf("连接 MySQL 失败: %w", err)
+	}
+	initCache()
+	return nil
 }
 
-func initRedis() {
-	_ = redis.NewClient(&redis.Options{})
-}
+func initMysql() error {
+	const prefix = "database.mysql.datasource."
+	c := mysqldriver.NewConfig()
+	c.Net = "tcp"
+	c.Addr = viper.GetString(prefix+"host") + ":" + viper.GetString(prefix+"port")
+	c.User = viper.GetString(prefix + "username")
+	c.Passwd = viper.GetString(prefix + "password")
+	c.DBName = viper.GetString(prefix + "dbname")
+	c.ParseTime = true
+	c.ClientFoundRows = true // 让 RowsAffected 表示匹配行数，值未变化时不会误判为记录不存在
+	c.Loc = time.Local
+	c.Collation = "utf8mb4_general_ci"
 
-func initMysql() {
-	gormMysql := Mysql{
-		Host:     viper.GetString("database.mysql.datasource.host"),
-		port:     viper.GetString("database.mysql.datasource.port"),
-		Username: viper.GetString("database.mysql.datasource.username"),
-		Password: viper.GetString("database.mysql.datasource.password"),
-		Dbname:   viper.GetString("database.mysql.datasource.dbname"),
-	}
-	dsn := gormMysql.Dsn()
-	db, err := gorm.Open(mysql.Open(dsn), &gorm.Config{
-		// 开启显示sql日志
-		Logger: logger.Default.LogMode(logger.Info),
-		// 禁用表名复数化
-		NamingStrategy: schema.NamingStrategy{
-			SingularTable: true,
-		},
-	})
+	db, err := openDB(c.FormatDSN())
 	if err != nil {
-		panic(err)
+		return err
 	}
-
-	d, err2 := db.DB()
-	if err2 != nil {
-		panic(err2)
-	}
-	err3 := d.Ping()
-	if err3 != nil {
-		panic(err3)
-	}
-
-	fmt.Println("连接数据库成功")
-
 	global.DB = db
+	log.Println("连接数据库成功")
+	return nil
+}
+
+// openDB 按项目约定（单数表名、唯一键冲突转换为 gorm.ErrDuplicatedKey）打开数据库
+func openDB(dsn string) (*gorm.DB, error) {
+	return gorm.Open(mysql.Open(dsn), &gorm.Config{
+		// 不输出 SQL 参数，避免手机号、密码摘要进入日志
+		Logger: logger.New(log.Default(), logger.Config{
+			SlowThreshold:             200 * time.Millisecond,
+			LogLevel:                  logger.Warn,
+			IgnoreRecordNotFoundError: true,
+			ParameterizedQueries:      true,
+		}),
+		TranslateError: true,
+		NamingStrategy: schema.NamingStrategy{SingularTable: true},
+	})
+}
+
+func initCache() {
+	c := redis.NewClient(&redis.Options{
+		Addr:     viper.GetString("database.redis.host") + ":" + viper.GetString("database.redis.port"),
+		Password: viper.GetString("database.redis.password"),
+		DB:       viper.GetInt("database.redis.database"),
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := c.Ping(ctx).Err(); err != nil {
+		_ = c.Close()
+		log.Printf("Redis 不可用，验证码改存内存: %v", err)
+		global.Cache = cache.NewMemory()
+		return
+	}
+	log.Println("连接 Redis 成功")
+	global.Cache = cache.NewRedis(c)
 }
